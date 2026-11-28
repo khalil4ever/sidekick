@@ -218,13 +218,30 @@ fun SettingsScreen(
                         fontWeight = FontWeight.SemiBold
                     )
 
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SidekickPreferences.AVAILABLE_MODELS.forEach { model ->
-                            FilterChip(
-                                selected = model == selectedModel,
-                                onClick = { onSelectModel(model) },
-                                label = { Text(model) }
-                            )
+                    var modelInput by remember(selectedModel) { mutableStateOf(selectedModel) }
+                    OutlinedTextField(
+                        value = modelInput,
+                        onValueChange = {
+                            modelInput = it
+                            onSelectModel(it)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Model name") },
+                        placeholder = { Text(SidekickPreferences.DEFAULT_MODEL) },
+                        singleLine = true
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        androidx.compose.material3.TextButton(
+                            onClick = {
+                                modelInput = SidekickPreferences.DEFAULT_MODEL
+                                onSelectModel(SidekickPreferences.DEFAULT_MODEL)
+                            }
+                        ) {
+                            Text("Reset to default")
                         }
                     }
 

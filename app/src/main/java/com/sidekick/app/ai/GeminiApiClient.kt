@@ -18,6 +18,7 @@ sealed class GeminiCallResult {
     data class Success(val text: String) : GeminiCallResult()
     data object NoInternet : GeminiCallResult()
     data class InvalidApiKey(val details: String) : GeminiCallResult()
+    data class ModelUnavailable(val details: String) : GeminiCallResult()
     data class RateLimited(val details: String) : GeminiCallResult()
     data class Failure(val message: String) : GeminiCallResult()
 }
@@ -43,10 +44,14 @@ class GeminiApiClient(
             return@withContext GeminiCallResult.InvalidApiKey("No Gemini API key configured.")
         }
 
-        val url = "$BASE_URL/models/$model:generateContent?key=$apiKey"
+        val cleanModel = model.trim().removePrefix("models/").ifEmpty {
+            com.sidekick.app.data.SidekickPreferences.DEFAULT_MODEL
+        }
+        val url = "$BASE_URL/models/$cleanModel:generateContent"
         val bodyString = json.encodeToString(requestPayload)
         val request = Request.Builder()
             .url(url)
+            .header("x-goog-api-key", apiKey.trim())
             .post(bodyString.toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
@@ -93,7 +98,7 @@ class GeminiApiClient(
         }
     }
 
-    private fun mapHttpError(code: Int, body: String): GeminiCallResult {
+    internal fun mapHttpError(code: Int, body: String): GeminiCallResult {
         val apiMessage = try {
             json.decodeFromString<GeminiResponse>(body).error?.message
         } catch (_: Exception) {
@@ -102,6 +107,16 @@ class GeminiApiClient(
         val lower = (apiMessage ?: body).lowercase()
 
         return when {
+            code == 404 ||
+                lower.contains("no longer available") ||
+                lower.contains("is not found") ||
+                lower.contains("not found for api version") ||
+                lower.contains("retired") ||
+                lower.contains("deprecated") -> {
+                GeminiCallResult.ModelUnavailable(
+                    apiMessage ?: "Model not found or unavailable (HTTP $code)."
+                )
+            }
             code == 401 || code == 403 ||
                 (code == 400 && (lower.contains("api key") || lower.contains("api_key"))) -> {
                 GeminiCallResult.InvalidApiKey(

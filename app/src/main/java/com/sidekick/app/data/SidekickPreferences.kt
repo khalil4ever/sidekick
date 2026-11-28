@@ -26,8 +26,17 @@ class SidekickPreferences(context: Context) {
         set(value) = prefs.edit().putFloat(KEY_BUBBLE_Y_FRACTION, value.coerceIn(0.05f, 0.90f)).apply()
 
     var geminiModel: String
-        get() = prefs.getString(KEY_GEMINI_MODEL, DEFAULT_MODEL) ?: DEFAULT_MODEL
-        set(value) = prefs.edit().putString(KEY_GEMINI_MODEL, value).apply()
+        get() {
+            val saved = prefs.getString(KEY_GEMINI_MODEL, null)?.trim().orEmpty()
+            if (saved.isEmpty() || saved == "gemini-2.5-flash") {
+                return DEFAULT_MODEL
+            }
+            return saved
+        }
+        set(value) {
+            val cleaned = value.trim().removePrefix("models/")
+            prefs.edit().putString(KEY_GEMINI_MODEL, cleaned.ifEmpty { DEFAULT_MODEL }).apply()
+        }
 
     var messagingTone: String
         get() = prefs.getString(KEY_MESSAGING_TONE, DEFAULT_TONE) ?: DEFAULT_TONE
@@ -84,15 +93,9 @@ class SidekickPreferences(context: Context) {
         private const val KEY_PENDING_WHATS_NEW_VERSION = "pending_whats_new_version"
         private const val KEY_PENDING_WHATS_NEW_NOTES = "pending_whats_new_notes"
 
-        const val DEFAULT_MODEL = "gemini-2.5-flash"
+        const val DEFAULT_MODEL = "gemini-3.8-flash"
         const val DEFAULT_TONE = "warm, natural, concise"
         const val DEFAULT_HIGHLIGHT_COLOR: Int = 0xFF00E5FF.toInt() // Cyan
-
-        val AVAILABLE_MODELS = listOf(
-            "gemini-2.5-flash",
-            "gemini-2.5-pro",
-            "gemini-2.0-flash"
-        )
 
         val HIGHLIGHT_COLOR_OPTIONS: List<Pair<String, Int>> = listOf(
             "Cyan" to 0xFF00E5FF.toInt(),

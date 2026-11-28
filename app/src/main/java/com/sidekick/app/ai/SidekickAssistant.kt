@@ -21,6 +21,7 @@ sealed class AssistantResult {
     data object MissingApiKey : AssistantResult()
     data object NoInternet : AssistantResult()
     data class InvalidApiKey(val details: String) : AssistantResult()
+    data object ModelUnavailable : AssistantResult()
     data class RateLimited(val details: String) : AssistantResult()
     data class Error(val message: String) : AssistantResult()
 }
@@ -105,6 +106,7 @@ class SidekickAssistant(
             is GeminiCallResult.Success -> GeminiJsonParser.parseDetection(detectResult.text)
             is GeminiCallResult.NoInternet -> return AssistantResult.NoInternet
             is GeminiCallResult.InvalidApiKey -> return AssistantResult.InvalidApiKey(detectResult.details)
+            is GeminiCallResult.ModelUnavailable -> return AssistantResult.ModelUnavailable
             is GeminiCallResult.RateLimited -> return AssistantResult.RateLimited(detectResult.details)
             is GeminiCallResult.Failure -> return AssistantResult.Error(detectResult.message)
         }
@@ -193,6 +195,7 @@ class SidekickAssistant(
             }
             is GeminiCallResult.NoInternet -> AssistantResult.NoInternet
             is GeminiCallResult.InvalidApiKey -> AssistantResult.InvalidApiKey(helpResult.details)
+            is GeminiCallResult.ModelUnavailable -> AssistantResult.ModelUnavailable
             is GeminiCallResult.RateLimited -> AssistantResult.RateLimited(helpResult.details)
             is GeminiCallResult.Failure -> AssistantResult.Error(helpResult.message)
         }
@@ -297,6 +300,7 @@ class SidekickAssistant(
             }
             is GeminiCallResult.NoInternet -> AssistantResult.NoInternet
             is GeminiCallResult.InvalidApiKey -> AssistantResult.InvalidApiKey(result.details)
+            is GeminiCallResult.ModelUnavailable -> AssistantResult.ModelUnavailable
             is GeminiCallResult.RateLimited -> AssistantResult.RateLimited(result.details)
             is GeminiCallResult.Failure -> AssistantResult.Error(result.message)
         }

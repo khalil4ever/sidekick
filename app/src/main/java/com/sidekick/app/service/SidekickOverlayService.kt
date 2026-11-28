@@ -505,6 +505,16 @@ class SidekickOverlayService : Service() {
                 }
             }
 
+            AssistantResult.ModelUnavailable -> {
+                panelState.update {
+                    it.copy(
+                        isLoading = false,
+                        errorMessage = "This AI model is no longer available. Open Settings and change the model name.",
+                        showOpenSettingsAction = true
+                    )
+                }
+            }
+
             AssistantResult.NoInternet -> {
                 panelState.update {
                     it.copy(
