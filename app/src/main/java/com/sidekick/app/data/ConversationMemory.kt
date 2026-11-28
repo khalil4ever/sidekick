@@ -10,6 +10,7 @@ data class ConversationTurn(
     val headline: String? = null,
     val steps: List<String> = emptyList(),
     val positionHint: String? = null,
+    val answeredByBackupModel: String? = null,
     val contextLabel: String? = null,
     val skillId: String? = null,
     val timestampMs: Long = System.currentTimeMillis()

@@ -48,6 +48,7 @@ class OverlayController(
     private val onAlysionModeChange: (com.sidekick.app.skills.AlysionMode) -> Unit,
     private val onReconnectClick: () -> Unit,
     private val onOpenSettingsClick: () -> Unit,
+    private val onRetryClick: () -> Unit,
     private val onClearChatClick: () -> Unit,
     private val onHighlightsDismissed: () -> Unit = {}
 ) {
@@ -192,6 +193,7 @@ class OverlayController(
                     onAlysionModeChange = onAlysionModeChange,
                     onReconnectClick = onReconnectClick,
                     onOpenSettingsClick = onOpenSettingsClick,
+                    onRetryClick = onRetryClick,
                     onClearChatClick = onClearChatClick,
                     onCloseClick = { closePanel() }
                 )

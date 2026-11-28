@@ -26,17 +26,74 @@ class SidekickPreferences(context: Context) {
         set(value) = prefs.edit().putFloat(KEY_BUBBLE_Y_FRACTION, value.coerceIn(0.05f, 0.90f)).apply()
 
     var geminiModel: String
+        get() = modelList.firstOrNull() ?: DEFAULT_MODEL
+        set(value) {
+            val cleaned = value.trim().removePrefix("models/").ifEmpty { DEFAULT_MODEL }
+            val updated = listOf(cleaned) + modelList.filterNot { it == cleaned }
+            modelList = updated
+        }
+
+    var modelList: List<String>
         get() {
-            val saved = prefs.getString(KEY_GEMINI_MODEL, null)?.trim().orEmpty()
-            if (saved.isEmpty() || saved == "gemini-2.5-flash") {
-                return DEFAULT_MODEL
+            val raw = prefs.getString(KEY_MODEL_LIST, null)
+            if (raw.isNullOrBlank()) {
+                return DEFAULT_MODELS
             }
-            return saved
+            val parsed = raw.lines()
+                .map { it.trim().removePrefix("models/") }
+                .filter { it.isNotEmpty() }
+                .distinct()
+            return if (parsed.isEmpty()) DEFAULT_MODELS else parsed
         }
         set(value) {
-            val cleaned = value.trim().removePrefix("models/")
-            prefs.edit().putString(KEY_GEMINI_MODEL, cleaned.ifEmpty { DEFAULT_MODEL }).apply()
+            val cleaned = value
+                .map { it.trim().removePrefix("models/") }
+                .filter { it.isNotEmpty() }
+                .distinct()
+            val toSave = if (cleaned.isEmpty()) DEFAULT_MODELS else cleaned
+            prefs.edit().putString(KEY_MODEL_LIST, toSave.joinToString("\n")).apply()
         }
+
+    fun resetModelListToDefault() {
+        modelList = DEFAULT_MODELS
+        clearLastWorkingModel()
+    }
+
+    var lastWorkingModel: String?
+        get() = prefs.getString(KEY_LAST_WORKING_MODEL, null)?.trim()?.takeIf { it.isNotEmpty() }
+        set(value) {
+            if (value.isNullOrBlank()) {
+                prefs.edit().remove(KEY_LAST_WORKING_MODEL).apply()
+            } else {
+                prefs.edit().putString(KEY_LAST_WORKING_MODEL, value.trim()).apply()
+            }
+        }
+
+    var lastWorkingModelAtMs: Long
+        get() = prefs.getLong(KEY_LAST_WORKING_MODEL_AT_MS, 0L)
+        set(value) = prefs.edit().putLong(KEY_LAST_WORKING_MODEL_AT_MS, value).apply()
+
+    fun recordWorkingModel(model: String, nowMs: Long = System.currentTimeMillis()) {
+        prefs.edit()
+            .putString(KEY_LAST_WORKING_MODEL, model.trim())
+            .putLong(KEY_LAST_WORKING_MODEL_AT_MS, nowMs)
+            .apply()
+    }
+
+    fun clearLastWorkingModel() {
+        prefs.edit()
+            .remove(KEY_LAST_WORKING_MODEL)
+            .remove(KEY_LAST_WORKING_MODEL_AT_MS)
+            .apply()
+    }
+
+    fun getOrderedModelsForAttempt(nowMs: Long = System.currentTimeMillis()): List<String> =
+        orderModelsWithSticky(
+            configuredModels = modelList,
+            lastWorkingModel = lastWorkingModel,
+            lastWorkingAtMs = lastWorkingModelAtMs,
+            nowMs = nowMs
+        )
 
     var messagingTone: String
         get() = prefs.getString(KEY_MESSAGING_TONE, DEFAULT_TONE) ?: DEFAULT_TONE
@@ -82,7 +139,9 @@ class SidekickPreferences(context: Context) {
         private const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
         private const val KEY_BUBBLE_SNAPPED_RIGHT = "bubble_snapped_right"
         private const val KEY_BUBBLE_Y_FRACTION = "bubble_y_fraction"
-        private const val KEY_GEMINI_MODEL = "gemini_model"
+        private const val KEY_MODEL_LIST = "gemini_model_list"
+        private const val KEY_LAST_WORKING_MODEL = "last_working_model"
+        private const val KEY_LAST_WORKING_MODEL_AT_MS = "last_working_model_at_ms"
         private const val KEY_MESSAGING_TONE = "messaging_tone"
         private const val KEY_SHOW_HIGHLIGHTS = "show_highlights"
         private const val KEY_HIGHLIGHT_COLOR = "highlight_color"
@@ -94,8 +153,38 @@ class SidekickPreferences(context: Context) {
         private const val KEY_PENDING_WHATS_NEW_NOTES = "pending_whats_new_notes"
 
         const val DEFAULT_MODEL = "gemini-3.8-flash"
+        val DEFAULT_MODELS: List<String> = listOf(
+            "gemini-3.8-flash",
+            "gemini-3.7-flash",
+            "gemini-3.5-flash-lite"
+        )
+        const val STICKY_MODEL_WINDOW_MS: Long = 10L * 60L * 1000L // 10 minutes
         const val DEFAULT_TONE = "warm, natural, concise"
         const val DEFAULT_HIGHLIGHT_COLOR: Int = 0xFF00E5FF.toInt() // Cyan
+
+        fun orderModelsWithSticky(
+            configuredModels: List<String>,
+            lastWorkingModel: String?,
+            lastWorkingAtMs: Long,
+            nowMs: Long
+        ): List<String> {
+            val base = configuredModels
+                .map { it.trim().removePrefix("models/") }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .ifEmpty { DEFAULT_MODELS }
+
+            val sticky = lastWorkingModel?.trim()?.removePrefix("models/")
+            val withinWindow = sticky != null &&
+                lastWorkingAtMs > 0L &&
+                (nowMs - lastWorkingAtMs) in 0L..STICKY_MODEL_WINDOW_MS
+
+            return if (withinWindow && sticky in base) {
+                listOf(sticky!!) + base.filterNot { it == sticky }
+            } else {
+                base
+            }
+        }
 
         val HIGHLIGHT_COLOR_OPTIONS: List<Pair<String, Int>> = listOf(
             "Cyan" to 0xFF00E5FF.toInt(),

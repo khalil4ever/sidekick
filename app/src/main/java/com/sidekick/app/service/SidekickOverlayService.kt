@@ -97,6 +97,7 @@ class SidekickOverlayService : Service() {
             },
             onReconnectClick = { launchReconnectPermission() },
             onOpenSettingsClick = { openAppSettings() },
+            onRetryClick = { handleHelpMeClicked() },
             onClearChatClick = { handleClearConversation() },
             onHighlightsDismissed = {
                 panelState.update { it.copy(hasActiveHighlights = false) }
@@ -410,17 +411,29 @@ class SidekickOverlayService : Service() {
                 isLoading = true,
                 statusText = "Reading screen & choosing skill...",
                 errorMessage = null,
-                showOpenSettingsAction = false
+                showOpenSettingsAction = false,
+                showRetryAction = false
             )
         }
 
+        val orderedModels = app.sidekickPreferences.getOrderedModelsForAttempt()
+        val primaryModel = app.sidekickPreferences.modelList.firstOrNull()
+            ?: com.sidekick.app.data.SidekickPreferences.DEFAULT_MODEL
+
         val result = assistant.analyzeScreen(
             apiKey = apiKey,
-            model = app.sidekickPreferences.geminiModel,
+            orderedModels = orderedModels,
+            primaryConfiguredModel = primaryModel,
             screenshot = screenshot,
             userQuestion = question,
             userTone = app.sidekickPreferences.messagingTone,
-            alysionMode = panelState.value.alysionMode
+            alysionMode = panelState.value.alysionMode,
+            onStatusUpdate = { status ->
+                panelState.update { it.copy(statusText = status) }
+            },
+            onModelSucceeded = { model ->
+                app.sidekickPreferences.recordWorkingModel(model)
+            }
         )
 
         applyAssistantResult(result, markAnalyzed = true, sourceScreenshot = screenshot)
@@ -432,16 +445,28 @@ class SidekickOverlayService : Service() {
                 isLoading = true,
                 statusText = "Thinking...",
                 errorMessage = null,
-                showOpenSettingsAction = false
+                showOpenSettingsAction = false,
+                showRetryAction = false
             )
         }
 
+        val orderedModels = app.sidekickPreferences.getOrderedModelsForAttempt()
+        val primaryModel = app.sidekickPreferences.modelList.firstOrNull()
+            ?: com.sidekick.app.data.SidekickPreferences.DEFAULT_MODEL
+
         val result = assistant.askFollowUp(
             apiKey = apiKey,
-            model = app.sidekickPreferences.geminiModel,
+            orderedModels = orderedModels,
+            primaryConfiguredModel = primaryModel,
             question = question,
             cachedScreenshot = currentScreenshot,
-            alysionMode = panelState.value.alysionMode
+            alysionMode = panelState.value.alysionMode,
+            onStatusUpdate = { status ->
+                panelState.update { it.copy(statusText = status) }
+            },
+            onModelSucceeded = { model ->
+                app.sidekickPreferences.recordWorkingModel(model)
+            }
         )
 
         applyAssistantResult(result, markAnalyzed = false, sourceScreenshot = null)
@@ -480,7 +505,8 @@ class SidekickOverlayService : Service() {
                         detectedContext = result.detectedContext,
                         hasActiveHighlights = highlightsVisible,
                         errorMessage = null,
-                        showOpenSettingsAction = false
+                        showOpenSettingsAction = false,
+                        showRetryAction = false
                     )
                 }
             }
@@ -489,8 +515,9 @@ class SidekickOverlayService : Service() {
                 panelState.update {
                     it.copy(
                         isLoading = false,
-                        errorMessage = "Add your Gemini API key in Settings first.",
-                        showOpenSettingsAction = true
+                        errorMessage = "Check your Gemini API key in Settings",
+                        showOpenSettingsAction = true,
+                        showRetryAction = false
                     )
                 }
             }
@@ -499,8 +526,9 @@ class SidekickOverlayService : Service() {
                 panelState.update {
                     it.copy(
                         isLoading = false,
-                        errorMessage = "Invalid Gemini API key. Check your key in Settings.",
-                        showOpenSettingsAction = true
+                        errorMessage = "Check your Gemini API key in Settings",
+                        showOpenSettingsAction = true,
+                        showRetryAction = false
                     )
                 }
             }
@@ -510,7 +538,8 @@ class SidekickOverlayService : Service() {
                     it.copy(
                         isLoading = false,
                         errorMessage = "This AI model is no longer available. Open Settings and change the model name.",
-                        showOpenSettingsAction = true
+                        showOpenSettingsAction = true,
+                        showRetryAction = false
                     )
                 }
             }
@@ -520,17 +549,19 @@ class SidekickOverlayService : Service() {
                     it.copy(
                         isLoading = false,
                         errorMessage = "No internet connection. Check Wi-Fi or mobile data.",
-                        showOpenSettingsAction = false
+                        showOpenSettingsAction = false,
+                        showRetryAction = true
                     )
                 }
             }
 
-            is AssistantResult.RateLimited -> {
+            AssistantResult.Overloaded -> {
                 panelState.update {
                     it.copy(
                         isLoading = false,
-                        errorMessage = "Gemini rate limit reached. Wait a few seconds and try again.",
-                        showOpenSettingsAction = false
+                        errorMessage = "Gemini is overloaded right now. Please try again in a minute.",
+                        showOpenSettingsAction = false,
+                        showRetryAction = true
                     )
                 }
             }
@@ -540,7 +571,8 @@ class SidekickOverlayService : Service() {
                     it.copy(
                         isLoading = false,
                         errorMessage = result.message,
-                        showOpenSettingsAction = false
+                        showOpenSettingsAction = false,
+                        showRetryAction = false
                     )
                 }
             }

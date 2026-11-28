@@ -259,7 +259,7 @@ class ScreenCaptureManager(
 
     companion object {
         private const val CAPTURE_TIMEOUT_MS = 3_000L
-        private const val MAX_CAPTURE_EDGE_PX = 1280
-        private const val JPEG_QUALITY = 82
+        private const val MAX_CAPTURE_EDGE_PX = 1600
+        private const val JPEG_QUALITY = 80
     }
 }

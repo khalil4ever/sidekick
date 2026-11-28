@@ -69,7 +69,8 @@ data class OverlayPanelUiState(
     val alysionMode: com.sidekick.app.skills.AlysionMode = com.sidekick.app.skills.AlysionMode.COACH,
     val projectionStopped: Boolean = false,
     val errorMessage: String? = null,
-    val showOpenSettingsAction: Boolean = false
+    val showOpenSettingsAction: Boolean = false,
+    val showRetryAction: Boolean = false
 )
 
 @Composable
@@ -82,6 +83,7 @@ fun AssistantPanelContent(
     onAlysionModeChange: (com.sidekick.app.skills.AlysionMode) -> Unit,
     onReconnectClick: () -> Unit,
     onOpenSettingsClick: () -> Unit,
+    onRetryClick: () -> Unit,
     onClearChatClick: () -> Unit,
     onCloseClick: () -> Unit
 ) {
@@ -296,6 +298,13 @@ fun AssistantPanelContent(
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text("Open Settings")
                                 }
+                            } else if (state.showRetryAction) {
+                                TextButton(
+                                    onClick = onRetryClick,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text("Try again", fontWeight = FontWeight.SemiBold)
+                                }
                             }
                         }
                     }
@@ -482,8 +491,18 @@ private fun TurnCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
+                if (!turn.answeredByBackupModel.isNullOrBlank()) {
+                    Text(
+                        text = "Answered by ${turn.answeredByBackupModel}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Spacer(modifier = Modifier.width(1.dp))
+                }
                 TextButton(
                     onClick = { onCopyReply(turn.assistantReply) },
                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)

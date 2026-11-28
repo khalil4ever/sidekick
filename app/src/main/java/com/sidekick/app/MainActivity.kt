@@ -61,7 +61,9 @@ class MainActivity : ComponentActivity() {
         )
     )
     private var hasApiKey by mutableStateOf(false)
-    private var selectedModel by mutableStateOf("")
+    private var modelList by mutableStateOf(SidekickPreferences.DEFAULT_MODELS)
+    private var isTestingModels by mutableStateOf(false)
+    private var modelTestResults by mutableStateOf<Map<String, com.sidekick.app.ai.ModelTestResult>>(emptyMap())
     private var messagingTone by mutableStateOf("")
     private var showHighlights by mutableStateOf(true)
     private var highlightColorArgb by mutableStateOf(SidekickPreferences.DEFAULT_HIGHLIGHT_COLOR)
@@ -184,7 +186,9 @@ class MainActivity : ComponentActivity() {
                     AppRoute.SETTINGS -> {
                         SettingsScreen(
                             initialApiKey = app.securePreferences.geminiApiKey,
-                            selectedModel = selectedModel,
+                            modelList = modelList,
+                            isTestingModels = isTestingModels,
+                            modelTestResults = modelTestResults,
                             messagingTone = messagingTone,
                             showHighlights = showHighlights,
                             highlightColorArgb = highlightColorArgb,
@@ -201,10 +205,16 @@ class MainActivity : ComponentActivity() {
                                 app.securePreferences.geminiApiKey = key
                                 hasApiKey = app.securePreferences.hasApiKey()
                             },
-                            onSelectModel = { model ->
-                                app.sidekickPreferences.geminiModel = model
-                                selectedModel = model
+                            onUpdateModelList = { updated ->
+                                app.sidekickPreferences.modelList = updated
+                                modelList = app.sidekickPreferences.modelList
                             },
+                            onResetModelsToDefault = {
+                                app.sidekickPreferences.resetModelListToDefault()
+                                modelList = app.sidekickPreferences.modelList
+                                modelTestResults = emptyMap()
+                            },
+                            onTestConnection = { runModelConnectionTests() },
                             onSaveMessagingTone = { tone ->
                                 app.sidekickPreferences.messagingTone = tone
                                 messagingTone = tone
@@ -508,6 +518,24 @@ class MainActivity : ComponentActivity() {
             .format(Date(timestampMs))
     }
 
+    private fun runModelConnectionTests() {
+        if (isTestingModels) return
+        val apiKey = app.securePreferences.geminiApiKey
+        val modelsToTest = app.sidekickPreferences.modelList
+        isTestingModels = true
+        modelTestResults = emptyMap()
+
+        lifecycleScope.launch {
+            val results = LinkedHashMap<String, com.sidekick.app.ai.ModelTestResult>()
+            for (model in modelsToTest) {
+                val res = app.geminiApiClient.testModelConnection(apiKey, model)
+                results[model] = res
+                modelTestResults = results.toMap()
+            }
+            isTestingModels = false
+        }
+    }
+
     private fun refreshState() {
         permissionStatus = PermissionStatus(
             hasOverlay = PermissionUtils.hasOverlayPermission(this),
@@ -518,7 +546,7 @@ class MainActivity : ComponentActivity() {
             hasBatteryExemption = PermissionUtils.isIgnoringBatteryOptimizations(this)
         )
         hasApiKey = app.securePreferences.hasApiKey()
-        selectedModel = app.sidekickPreferences.geminiModel
+        modelList = app.sidekickPreferences.modelList
         messagingTone = app.sidekickPreferences.messagingTone
         showHighlights = app.sidekickPreferences.showHighlights
         highlightColorArgb = app.sidekickPreferences.highlightColorArgb

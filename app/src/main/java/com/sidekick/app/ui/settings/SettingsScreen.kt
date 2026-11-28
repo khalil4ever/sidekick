@@ -58,7 +58,9 @@ import com.sidekick.app.ui.onboarding.PermissionStatus
 @Composable
 fun SettingsScreen(
     initialApiKey: String,
-    selectedModel: String,
+    modelList: List<String>,
+    isTestingModels: Boolean,
+    modelTestResults: Map<String, com.sidekick.app.ai.ModelTestResult>,
     messagingTone: String,
     showHighlights: Boolean,
     highlightColorArgb: Int,
@@ -72,7 +74,9 @@ fun SettingsScreen(
     isCheckingUpdates: Boolean,
     updateStatusMessage: String?,
     onSaveApiKey: (String) -> Unit,
-    onSelectModel: (String) -> Unit,
+    onUpdateModelList: (List<String>) -> Unit,
+    onResetModelsToDefault: () -> Unit,
+    onTestConnection: () -> Unit,
     onSaveMessagingTone: (String) -> Unit,
     onToggleShowHighlights: (Boolean) -> Unit,
     onSelectHighlightColor: (Int) -> Unit,
@@ -202,7 +206,7 @@ fun SettingsScreen(
                 }
             }
 
-            // Model & Tone
+            // Model list & Tone
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
@@ -213,33 +217,140 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "Model & Style",
+                        text = "Model list",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
-
-                    var modelInput by remember(selectedModel) { mutableStateOf(selectedModel) }
-                    OutlinedTextField(
-                        value = modelInput,
-                        onValueChange = {
-                            modelInput = it
-                            onSelectModel(it)
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        label = { Text("Model name") },
-                        placeholder = { Text(SidekickPreferences.DEFAULT_MODEL) },
-                        singleLine = true
+                    Text(
+                        text = "Tried in order if Gemini is busy. The last working model is tried first for 10 minutes.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+
+                    modelList.forEachIndexed { index, model ->
+                        val testResult = modelTestResults[model]
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = model,
+                                onValueChange = { edited ->
+                                    val updated = modelList.toMutableList()
+                                    updated[index] = edited
+                                    onUpdateModelList(updated)
+                                },
+                                modifier = Modifier.weight(1f),
+                                label = { Text(if (index == 0) "Primary" else "Backup ${index}") },
+                                singleLine = true
+                            )
+
+                            Column {
+                                IconButton(
+                                    onClick = {
+                                        if (index > 0) {
+                                            val updated = modelList.toMutableList()
+                                            val item = updated.removeAt(index)
+                                            updated.add(index - 1, item)
+                                            onUpdateModelList(updated)
+                                        }
+                                    },
+                                    enabled = index > 0,
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Text("▲", style = MaterialTheme.typography.labelSmall)
+                                }
+                                IconButton(
+                                    onClick = {
+                                        if (index < modelList.lastIndex) {
+                                            val updated = modelList.toMutableList()
+                                            val item = updated.removeAt(index)
+                                            updated.add(index + 1, item)
+                                            onUpdateModelList(updated)
+                                        }
+                                    },
+                                    enabled = index < modelList.lastIndex,
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Text("▼", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+
+                            IconButton(
+                                onClick = {
+                                    if (modelList.size > 1) {
+                                        val updated = modelList.toMutableList()
+                                        updated.removeAt(index)
+                                        onUpdateModelList(updated)
+                                    }
+                                },
+                                enabled = modelList.size > 1,
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Text("✕", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+
+                        if (testResult != null) {
+                            val badge = if (testResult.isOk) "✓" else "✗"
+                            val tint = if (testResult.isOk) {
+                                MaterialTheme.colorScheme.secondary
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            }
+                            Text(
+                                text = "$badge ${testResult.model}: ${testResult.summary}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tint
+                            )
+                        }
+                    }
+
+                    // Add a new model
+                    var newModelInput by remember { mutableStateOf("") }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = newModelInput,
+                            onValueChange = { newModelInput = it },
+                            modifier = Modifier.weight(1f),
+                            placeholder = { Text("Add model (e.g. gemini-3.7-flash)", style = MaterialTheme.typography.bodySmall) },
+                            singleLine = true
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                val cleaned = newModelInput.trim().removePrefix("models/")
+                                if (cleaned.isNotEmpty()) {
+                                    onUpdateModelList(modelList + cleaned)
+                                    newModelInput = ""
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Add")
+                        }
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Button(
+                            onClick = onTestConnection,
+                            enabled = !isTestingModels,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text(if (isTestingModels) "Testing..." else "Test connection")
+                        }
+
                         androidx.compose.material3.TextButton(
-                            onClick = {
-                                modelInput = SidekickPreferences.DEFAULT_MODEL
-                                onSelectModel(SidekickPreferences.DEFAULT_MODEL)
-                            }
+                            onClick = onResetModelsToDefault
                         ) {
                             Text("Reset to default")
                         }

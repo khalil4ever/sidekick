@@ -1,32 +1,140 @@
 package com.sidekick.app.ai
 
 import com.sidekick.app.data.SidekickPreferences
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GeminiApiClientTest {
 
-    private val client = GeminiApiClient()
+    private val client = GeminiApiClient(retryDelayProvider = { 0L })
 
     @Test
-    fun defaultModelIsGemini38Flash() {
-        assertEquals("gemini-3.8-flash", SidekickPreferences.DEFAULT_MODEL)
+    fun defaultModelListMatchesExpectedOrder() {
+        assertEquals(
+            listOf("gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-flash-lite"),
+            SidekickPreferences.DEFAULT_MODELS
+        )
     }
 
     @Test
-    fun maps404AndRetiredModelErrorsToModelUnavailable() {
-        val retiredBody = """{"error":{"code":400,"message":"models/gemini-2.5-flash is no longer available to new users. Please update your code to use models/gemini-3.8-flash"}}"""
+    fun stickyModelPrioritizedWithinTenMinutesAndExpiresAfter() {
+        val base = SidekickPreferences.DEFAULT_MODELS
+        val now = 1_000_000L
+
+        val withinWindow = SidekickPreferences.orderModelsWithSticky(
+            configuredModels = base,
+            lastWorkingModel = "gemini-3.7-flash",
+            lastWorkingAtMs = now - 5 * 60 * 1000L,
+            nowMs = now
+        )
+        assertEquals(
+            listOf("gemini-3.7-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"),
+            withinWindow
+        )
+
+        val expired = SidekickPreferences.orderModelsWithSticky(
+            configuredModels = base,
+            lastWorkingModel = "gemini-3.7-flash",
+            lastWorkingAtMs = now - 11 * 60 * 1000L,
+            nowMs = now
+        )
+        assertEquals(base, expired)
+    }
+
+    @Test
+    fun thinkingConfigLowOnlyForGemini38Flash() {
+        val baseReq = GeminiRequest(
+            contents = listOf(GeminiContent(role = "user", parts = listOf(GeminiPart(text = "hi")))),
+            generationConfig = GeminiGenerationConfig(maxOutputTokens = 800)
+        )
+
+        val req38 = client.applyThinkingConfigForModel("gemini-3.8-flash", baseReq)
+        assertEquals("LOW", req38.generationConfig?.thinkingConfig?.thinkingLevel)
+
+        val req37 = client.applyThinkingConfigForModel("gemini-3.7-flash", baseReq)
+        assertNull(req37.generationConfig?.thinkingConfig)
+
+        val req35 = client.applyThinkingConfigForModel("gemini-3.5-flash-lite", baseReq)
+        assertNull(req35.generationConfig?.thinkingConfig)
+    }
+
+    @Test
+    fun mapsHttpErrorsAccordingToRetryPolicy() {
+        val retiredBody = """{"error":{"code":400,"message":"models/gemini-2.5-flash is no longer available to new users."}}"""
         assertTrue(client.mapHttpError(400, retiredBody) is GeminiCallResult.ModelUnavailable)
+        assertTrue(client.mapHttpError(404, """{"error":{"message":"not found"}}""") is GeminiCallResult.ModelUnavailable)
 
-        val notFoundBody = """{"error":{"code":404,"message":"models/unknown-model is not found for API version v1beta"}}"""
-        assertTrue(client.mapHttpError(404, notFoundBody) is GeminiCallResult.ModelUnavailable)
+        assertTrue(client.mapHttpError(503, """{"error":{"message":"high demand"}}""") is GeminiCallResult.RetryableError)
+        assertTrue(client.mapHttpError(429, """{"error":{"message":"quota"}}""") is GeminiCallResult.RetryableError)
+        assertTrue(client.mapHttpError(500, "{}") is GeminiCallResult.RetryableError)
+        assertTrue(client.mapHttpError(504, "{}") is GeminiCallResult.RetryableError)
+
+        assertTrue(client.mapHttpError(401, "{}") is GeminiCallResult.InvalidApiKey)
+        assertTrue(client.mapHttpError(403, "{}") is GeminiCallResult.InvalidApiKey)
+
+        val badReq = client.mapHttpError(400, """{"error":{"message":"Invalid JSON payload"}}""")
+        assertTrue(badReq is GeminiCallResult.BadRequest)
     }
 
     @Test
-    fun mapsInvalidApiKeyAndRateLimitCorrectly() {
-        val badKeyBody = """{"error":{"code":400,"message":"API key not valid. Please pass a valid API key."}}"""
-        assertTrue(client.mapHttpError(400, badKeyBody) is GeminiCallResult.InvalidApiKey)
-        assertTrue(client.mapHttpError(429, """{"error":{"code":429,"message":"Quota exceeded"}}""") is GeminiCallResult.RateLimited)
+    fun retries503OnceThenFallsBackToBackupModel() = runTest {
+        val calls = mutableListOf<String>()
+        val statuses = mutableListOf<String>()
+
+        val result = client.executeFallbackLoop(
+            models = listOf("gemini-3.8-flash", "gemini-3.7-flash"),
+            onStatusUpdate = { statuses.add(it) }
+        ) { model ->
+            calls.add(model)
+            if (model == "gemini-3.8-flash") {
+                GeminiCallResult.RetryableError(503, "busy")
+            } else {
+                GeminiCallResult.Success(text = "ok", usedModel = model)
+            }
+        }
+
+        assertEquals(listOf("gemini-3.8-flash", "gemini-3.8-flash", "gemini-3.7-flash"), calls)
+        assertTrue(result is GeminiCallResult.Success)
+        assertEquals("gemini-3.7-flash", (result as GeminiCallResult.Success).usedModel)
+        assertTrue(statuses.any { it.contains("Gemini is busy", ignoreCase = true) })
+    }
+
+    @Test
+    fun skips404ImmediatelyAndStopsOn401Or400() = runTest {
+        val calls404 = mutableListOf<String>()
+        val res404 = client.executeFallbackLoop(listOf("m1", "m2")) { model ->
+            calls404.add(model)
+            if (model == "m1") GeminiCallResult.ModelUnavailable("404")
+            else GeminiCallResult.Success("ok", model)
+        }
+        assertEquals(listOf("m1", "m2"), calls404)
+        assertTrue(res404 is GeminiCallResult.Success)
+
+        val calls401 = mutableListOf<String>()
+        val res401 = client.executeFallbackLoop(listOf("m1", "m2")) { model ->
+            calls401.add(model)
+            GeminiCallResult.InvalidApiKey("bad key")
+        }
+        assertEquals(listOf("m1"), calls401)
+        assertTrue(res401 is GeminiCallResult.InvalidApiKey)
+
+        val calls400 = mutableListOf<String>()
+        val res400 = client.executeFallbackLoop(listOf("m1", "m2")) { model ->
+            calls400.add(model)
+            GeminiCallResult.BadRequest("Bad request")
+        }
+        assertEquals(listOf("m1"), calls400)
+        assertTrue(res400 is GeminiCallResult.BadRequest)
+    }
+
+    @Test
+    fun returnsOverloadedWhenAllModelsFailWith503() = runTest {
+        val result = client.executeFallbackLoop(listOf("m1", "m2")) {
+            GeminiCallResult.RetryableError(503, "high demand")
+        }
+        assertTrue(result is GeminiCallResult.Overloaded)
     }
 }

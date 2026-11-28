@@ -44,12 +44,20 @@ data class GeminiInlineData(
 )
 
 @Serializable
+data class GeminiThinkingConfig(
+    @SerialName("thinkingLevel")
+    val thinkingLevel: String
+)
+
+@Serializable
 data class GeminiGenerationConfig(
     val temperature: Double? = null,
     @SerialName("maxOutputTokens")
     val maxOutputTokens: Int? = null,
     @SerialName("responseMimeType")
-    val responseMimeType: String? = null
+    val responseMimeType: String? = null,
+    @SerialName("thinkingConfig")
+    val thinkingConfig: GeminiThinkingConfig? = null
 )
 
 @Serializable

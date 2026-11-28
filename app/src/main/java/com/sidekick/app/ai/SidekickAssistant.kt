@@ -15,6 +15,8 @@ sealed class AssistantResult {
         val confidence: Double,
         val skillId: String,
         val skillName: String,
+        val usedModel: String,
+        val isBackupModel: Boolean = false,
         val isFollowUp: Boolean = false
     ) : AssistantResult()
 
@@ -22,7 +24,7 @@ sealed class AssistantResult {
     data object NoInternet : AssistantResult()
     data class InvalidApiKey(val details: String) : AssistantResult()
     data object ModelUnavailable : AssistantResult()
-    data class RateLimited(val details: String) : AssistantResult()
+    data object Overloaded : AssistantResult()
     data class Error(val message: String) : AssistantResult()
 }
 
@@ -33,8 +35,7 @@ sealed class AssistantResult {
  *    (falling back to General if confidence < 0.6) and parse the structured JSON answer
  *    (headline, steps, highlights, position_hint) with safe raw-text fallback.
  *
- * Also supports follow-up turns ("why?", "what next?", Practice answers) using [ConversationMemory]
- * without requiring a new screenshot or redrawing stale highlights.
+ * Uses retry + backup model fallback capped at 60s overall so the spinner never hangs.
  */
 class SidekickAssistant(
     private val apiClient: GeminiApiClient,
@@ -47,14 +48,18 @@ class SidekickAssistant(
 
     suspend fun analyzeScreen(
         apiKey: String,
-        model: String,
+        orderedModels: List<String>,
+        primaryConfiguredModel: String,
         screenshot: ScreenshotData,
         userQuestion: String?,
         userTone: String,
-        alysionMode: com.sidekick.app.skills.AlysionMode = com.sidekick.app.skills.AlysionMode.COACH
+        alysionMode: com.sidekick.app.skills.AlysionMode = com.sidekick.app.skills.AlysionMode.COACH,
+        onStatusUpdate: (String) -> Unit = {},
+        onModelSucceeded: (String) -> Unit = {}
     ): AssistantResult {
         if (apiKey.isBlank()) return AssistantResult.MissingApiKey
 
+        val deadlineMs = System.currentTimeMillis() + GeminiApiClient.OVERALL_TIMEOUT_MS
         val imageBase64 = screenshot.toBase64()
 
         // Step 1: DETECT (JSON only)
@@ -102,13 +107,26 @@ class SidekickAssistant(
             )
         )
 
-        val detection = when (val detectResult = apiClient.generateContent(apiKey, model, detectRequest)) {
-            is GeminiCallResult.Success -> GeminiJsonParser.parseDetection(detectResult.text)
+        val remainingForDetect = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(1_000L)
+        val detectOutcome = apiClient.generateContentWithFallback(
+            apiKey = apiKey,
+            orderedModels = orderedModels,
+            requestPayload = detectRequest,
+            overallTimeoutMs = remainingForDetect,
+            onStatusUpdate = onStatusUpdate
+        )
+
+        val (detection, detectModel) = when (detectOutcome) {
+            is GeminiCallResult.Success -> {
+                onModelSucceeded(detectOutcome.usedModel)
+                GeminiJsonParser.parseDetection(detectOutcome.text) to detectOutcome.usedModel
+            }
             is GeminiCallResult.NoInternet -> return AssistantResult.NoInternet
-            is GeminiCallResult.InvalidApiKey -> return AssistantResult.InvalidApiKey(detectResult.details)
+            is GeminiCallResult.InvalidApiKey -> return AssistantResult.InvalidApiKey(detectOutcome.details)
             is GeminiCallResult.ModelUnavailable -> return AssistantResult.ModelUnavailable
-            is GeminiCallResult.RateLimited -> return AssistantResult.RateLimited(detectResult.details)
-            is GeminiCallResult.Failure -> return AssistantResult.Error(detectResult.message)
+            is GeminiCallResult.Overloaded, is GeminiCallResult.RetryableError -> return AssistantResult.Overloaded
+            is GeminiCallResult.BadRequest -> return AssistantResult.Error(detectOutcome.message)
+            is GeminiCallResult.Failure -> return AssistantResult.Error(detectOutcome.message)
         }
 
         // Step 2: HELP (select most specific matching skill & build prompt)
@@ -157,14 +175,33 @@ class SidekickAssistant(
             contents = contents,
             generationConfig = GeminiGenerationConfig(
                 temperature = 0.35,
-                maxOutputTokens = 650,
+                maxOutputTokens = 800,
                 responseMimeType = "application/json"
             )
         )
 
-        return when (val helpResult = apiClient.generateContent(apiKey, model, helpRequest)) {
+        val remainingForHelp = deadlineMs - System.currentTimeMillis()
+        if (remainingForHelp <= 1_500L) {
+            return AssistantResult.Overloaded
+        }
+
+        // Prefer the model that just succeeded in DETECT first
+        val helpModels = listOf(detectModel) + orderedModels.filterNot { it == detectModel }
+
+        return when (
+            val helpResult = apiClient.generateContentWithFallback(
+                apiKey = apiKey,
+                orderedModels = helpModels,
+                requestPayload = helpRequest,
+                overallTimeoutMs = remainingForHelp,
+                onStatusUpdate = onStatusUpdate
+            )
+        ) {
             is GeminiCallResult.Success -> {
+                onModelSucceeded(helpResult.usedModel)
                 val parsedAnswer = GeminiJsonParser.parseAnswer(helpResult.text)
+                val isBackup = helpResult.usedModel.isNotBlank() &&
+                    helpResult.usedModel != primaryConfiguredModel
                 lastContext = skillContext
                 lastSkillId = selectedSkill.id
                 lastSkillName = selectedSkill.displayName
@@ -178,6 +215,7 @@ class SidekickAssistant(
                         headline = parsedAnswer.headline.takeIf { parsedAnswer.isStructured },
                         steps = if (parsedAnswer.isStructured) parsedAnswer.steps else emptyList(),
                         positionHint = parsedAnswer.positionHint.takeIf { it.isNotBlank() },
+                        answeredByBackupModel = helpResult.usedModel.takeIf { isBackup },
                         contextLabel = detection.context,
                         skillId = selectedSkill.id
                     )
@@ -190,13 +228,16 @@ class SidekickAssistant(
                     confidence = detection.confidence,
                     skillId = selectedSkill.id,
                     skillName = selectedSkill.displayName,
+                    usedModel = helpResult.usedModel,
+                    isBackupModel = isBackup,
                     isFollowUp = false
                 )
             }
             is GeminiCallResult.NoInternet -> AssistantResult.NoInternet
             is GeminiCallResult.InvalidApiKey -> AssistantResult.InvalidApiKey(helpResult.details)
             is GeminiCallResult.ModelUnavailable -> AssistantResult.ModelUnavailable
-            is GeminiCallResult.RateLimited -> AssistantResult.RateLimited(helpResult.details)
+            is GeminiCallResult.Overloaded, is GeminiCallResult.RetryableError -> AssistantResult.Overloaded
+            is GeminiCallResult.BadRequest -> AssistantResult.Error(helpResult.message)
             is GeminiCallResult.Failure -> AssistantResult.Error(helpResult.message)
         }
     }
@@ -208,10 +249,13 @@ class SidekickAssistant(
      */
     suspend fun askFollowUp(
         apiKey: String,
-        model: String,
+        orderedModels: List<String>,
+        primaryConfiguredModel: String,
         question: String,
         cachedScreenshot: ScreenshotData?,
-        alysionMode: com.sidekick.app.skills.AlysionMode = com.sidekick.app.skills.AlysionMode.COACH
+        alysionMode: com.sidekick.app.skills.AlysionMode = com.sidekick.app.skills.AlysionMode.COACH,
+        onStatusUpdate: (String) -> Unit = {},
+        onModelSucceeded: (String) -> Unit = {}
     ): AssistantResult {
         if (apiKey.isBlank()) return AssistantResult.MissingApiKey
         val trimmed = question.trim()
@@ -269,14 +313,25 @@ class SidekickAssistant(
             contents = contents,
             generationConfig = GeminiGenerationConfig(
                 temperature = 0.35,
-                maxOutputTokens = 550,
+                maxOutputTokens = 800,
                 responseMimeType = "application/json"
             )
         )
 
-        return when (val result = apiClient.generateContent(apiKey, model, request)) {
+        return when (
+            val result = apiClient.generateContentWithFallback(
+                apiKey = apiKey,
+                orderedModels = orderedModels,
+                requestPayload = request,
+                overallTimeoutMs = GeminiApiClient.OVERALL_TIMEOUT_MS,
+                onStatusUpdate = onStatusUpdate
+            )
+        ) {
             is GeminiCallResult.Success -> {
+                onModelSucceeded(result.usedModel)
                 val parsed = GeminiJsonParser.parseAnswer(result.text).copy(highlights = emptyList())
+                val isBackup = result.usedModel.isNotBlank() &&
+                    result.usedModel != primaryConfiguredModel
                 conversationMemory.addTurn(
                     ConversationTurn(
                         userMessage = trimmed,
@@ -284,6 +339,7 @@ class SidekickAssistant(
                         headline = parsed.headline.takeIf { parsed.isStructured },
                         steps = if (parsed.isStructured) parsed.steps else emptyList(),
                         positionHint = parsed.positionHint.takeIf { it.isNotBlank() },
+                        answeredByBackupModel = result.usedModel.takeIf { isBackup },
                         contextLabel = lastContext?.context,
                         skillId = lastSkillId
                     )
@@ -295,13 +351,16 @@ class SidekickAssistant(
                     confidence = lastContext?.confidence ?: 0.0,
                     skillId = lastSkillId,
                     skillName = lastSkillName,
+                    usedModel = result.usedModel,
+                    isBackupModel = isBackup,
                     isFollowUp = true
                 )
             }
             is GeminiCallResult.NoInternet -> AssistantResult.NoInternet
             is GeminiCallResult.InvalidApiKey -> AssistantResult.InvalidApiKey(result.details)
             is GeminiCallResult.ModelUnavailable -> AssistantResult.ModelUnavailable
-            is GeminiCallResult.RateLimited -> AssistantResult.RateLimited(result.details)
+            is GeminiCallResult.Overloaded, is GeminiCallResult.RetryableError -> AssistantResult.Overloaded
+            is GeminiCallResult.BadRequest -> AssistantResult.Error(result.message)
             is GeminiCallResult.Failure -> AssistantResult.Error(result.message)
         }
     }
