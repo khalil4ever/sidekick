@@ -566,6 +566,17 @@ class SidekickOverlayService : Service() {
                 }
             }
 
+            AssistantResult.QuotaExceeded -> {
+                panelState.update {
+                    it.copy(
+                        isLoading = false,
+                        errorMessage = "API key quota/rate limit reached (HTTP 429). Wait a minute or check your key in Settings.",
+                        showOpenSettingsAction = false,
+                        showRetryAction = true
+                    )
+                }
+            }
+
             is AssistantResult.Error -> {
                 panelState.update {
                     it.copy(

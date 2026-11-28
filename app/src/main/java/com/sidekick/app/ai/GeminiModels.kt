@@ -33,7 +33,8 @@ data class GeminiContent(
 data class GeminiPart(
     val text: String? = null,
     @SerialName("inline_data")
-    val inlineData: GeminiInlineData? = null
+    val inlineData: GeminiInlineData? = null,
+    val thought: Boolean? = null
 )
 
 @Serializable

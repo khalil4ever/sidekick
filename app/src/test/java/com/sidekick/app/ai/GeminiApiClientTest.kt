@@ -12,9 +12,14 @@ class GeminiApiClientTest {
     private val client = GeminiApiClient(retryDelayProvider = { 0L })
 
     @Test
-    fun defaultModelListMatchesExpectedOrder() {
+    fun defaultModelListMatchesIndependentBackends() {
         assertEquals(
-            listOf("gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-flash-lite"),
+            listOf(
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-3.6-flash",
+                "gemini-3.1-flash-lite"
+            ),
             SidekickPreferences.DEFAULT_MODELS
         )
     }
@@ -26,18 +31,23 @@ class GeminiApiClientTest {
 
         val withinWindow = SidekickPreferences.orderModelsWithSticky(
             configuredModels = base,
-            lastWorkingModel = "gemini-3.7-flash",
+            lastWorkingModel = "gemini-3.5-flash-lite",
             lastWorkingAtMs = now - 5 * 60 * 1000L,
             nowMs = now
         )
         assertEquals(
-            listOf("gemini-3.7-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"),
+            listOf(
+                "gemini-3.5-flash-lite",
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
+                "gemini-3.1-flash-lite"
+            ),
             withinWindow
         )
 
         val expired = SidekickPreferences.orderModelsWithSticky(
             configuredModels = base,
-            lastWorkingModel = "gemini-3.7-flash",
+            lastWorkingModel = "gemini-3.5-flash-lite",
             lastWorkingAtMs = now - 11 * 60 * 1000L,
             nowMs = now
         )
@@ -45,17 +55,19 @@ class GeminiApiClientTest {
     }
 
     @Test
-    fun thinkingConfigLowOnlyForGemini38Flash() {
+    fun thinkingConfigLowOnlyForGemini38FlashAndStripsTemperature() {
         val baseReq = GeminiRequest(
             contents = listOf(GeminiContent(role = "user", parts = listOf(GeminiPart(text = "hi")))),
-            generationConfig = GeminiGenerationConfig(maxOutputTokens = 800)
+            generationConfig = GeminiGenerationConfig(temperature = 0.35, maxOutputTokens = 800)
         )
 
         val req38 = client.applyThinkingConfigForModel("gemini-3.8-flash", baseReq)
         assertEquals("LOW", req38.generationConfig?.thinkingConfig?.thinkingLevel)
+        assertNull(req38.generationConfig?.temperature)
 
-        val req37 = client.applyThinkingConfigForModel("gemini-3.7-flash", baseReq)
-        assertNull(req37.generationConfig?.thinkingConfig)
+        val req36 = client.applyThinkingConfigForModel("gemini-3.6-flash", baseReq)
+        assertNull(req36.generationConfig?.thinkingConfig)
+        assertEquals(0.35, req36.generationConfig?.temperature ?: 0.0, 0.001)
 
         val req35 = client.applyThinkingConfigForModel("gemini-3.5-flash-lite", baseReq)
         assertNull(req35.generationConfig?.thinkingConfig)
@@ -80,12 +92,12 @@ class GeminiApiClientTest {
     }
 
     @Test
-    fun retries503OnceThenFallsBackToBackupModel() = runTest {
+    fun retries503OnceThenSkipsRouted37AliasAndReaches35FlashLite() = runTest {
         val calls = mutableListOf<String>()
         val statuses = mutableListOf<String>()
 
         val result = client.executeFallbackLoop(
-            models = listOf("gemini-3.8-flash", "gemini-3.7-flash"),
+            models = listOf("gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-flash-lite"),
             onStatusUpdate = { statuses.add(it) }
         ) { model ->
             calls.add(model)
@@ -96,9 +108,9 @@ class GeminiApiClientTest {
             }
         }
 
-        assertEquals(listOf("gemini-3.8-flash", "gemini-3.8-flash", "gemini-3.7-flash"), calls)
+        assertEquals(listOf("gemini-3.8-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"), calls)
         assertTrue(result is GeminiCallResult.Success)
-        assertEquals("gemini-3.7-flash", (result as GeminiCallResult.Success).usedModel)
+        assertEquals("gemini-3.5-flash-lite", (result as GeminiCallResult.Success).usedModel)
         assertTrue(statuses.any { it.contains("Gemini is busy", ignoreCase = true) })
     }
 
@@ -131,10 +143,15 @@ class GeminiApiClientTest {
     }
 
     @Test
-    fun returnsOverloadedWhenAllModelsFailWith503() = runTest {
-        val result = client.executeFallbackLoop(listOf("m1", "m2")) {
+    fun returnsOverloadedFor503AndQuotaExceededForAll429() = runTest {
+        val res503 = client.executeFallbackLoop(listOf("m1", "m2")) {
             GeminiCallResult.RetryableError(503, "high demand")
         }
-        assertTrue(result is GeminiCallResult.Overloaded)
+        assertTrue(res503 is GeminiCallResult.Overloaded)
+
+        val res429 = client.executeFallbackLoop(listOf("m1", "m2")) {
+            GeminiCallResult.RetryableError(429, "quota")
+        }
+        assertTrue(res429 is GeminiCallResult.QuotaExceeded)
     }
 }

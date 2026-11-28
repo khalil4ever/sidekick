@@ -26,6 +26,7 @@ sealed class GeminiCallResult {
     data class RetryableError(val httpCode: Int?, val details: String) : GeminiCallResult()
     data class BadRequest(val message: String) : GeminiCallResult()
     data object Overloaded : GeminiCallResult()
+    data object QuotaExceeded : GeminiCallResult()
     data class Failure(val message: String) : GeminiCallResult()
 }
 
@@ -39,10 +40,10 @@ data class ModelTestResult(
 /**
  * Lightweight OkHttp + Kotlinx Serialization client for the Gemini Generative Language REST API.
  *
- * - Connect timeout 10s, total call timeout 25s per attempt.
- * - Retries 503/429/500/504/timeout once after ~2s jitter, then falls back through backup models.
+ * - Connect timeout 10s, total call timeout 20s per attempt so all backup models fit comfortably inside 60s.
+ * - Retries 503/429/500/504/timeout once after ~2s jitter, then falls back through independent backup models.
  * - Caps overall retry/fallback budget at ~60s so the spinner never hangs.
- * - Sends thinkingLevel "LOW" only to gemini-3.8-flash (never "MINIMAL", none to other models).
+ * - Sends thinkingLevel "low" only to gemini-3.8-flash (never "minimal", none to other models).
  */
 class GeminiApiClient(
     private val httpClient: OkHttpClient = defaultHttpClient(),
@@ -94,15 +95,22 @@ class GeminiApiClient(
                     )
                 }
 
-                val text = parsed.candidates
+                val parts = parsed.candidates
                     .firstOrNull()
                     ?.content
                     ?.parts
-                    ?.mapNotNull { it.text }
-                    ?.joinToString("\n")
-                    ?.trim()
+                    .orEmpty()
 
-                if (text.isNullOrBlank()) {
+                val text = parts
+                    .filter { it.thought != true }
+                    .mapNotNull { it.text }
+                    .joinToString("\n")
+                    .trim()
+                    .ifEmpty {
+                        parts.mapNotNull { it.text }.joinToString("\n").trim()
+                    }
+
+                if (text.isBlank()) {
                     GeminiCallResult.Failure("Gemini returned an empty answer. Try again.")
                 } else {
                     GeminiCallResult.Success(text = text, usedModel = cleanModel)
@@ -170,12 +178,22 @@ class GeminiApiClient(
         callModel: suspend (String) -> GeminiCallResult
     ): GeminiCallResult {
         var sawRetryable = false
+        var sawQuota429 = true
+        var retryableCount = 0
         var sawUnavailable = false
+        var gemini38Failed = false
         var lastFailure: GeminiCallResult? = null
 
         for ((index, model) in models.withIndex()) {
+            // Google automatically routes gemini-3.7-flash to gemini-3.8-flash;
+            // if gemini-3.8-flash already failed in this pass, skip redundant alias attempts
+            // unless gemini-3.7-flash is the only remaining model in a custom 2-item list without others.
+            if (model == "gemini-3.7-flash" && gemini38Failed && models.size > 2) {
+                continue
+            }
+
             if (index > 0) {
-                onStatusUpdate("Gemini is busy, trying a backup model...")
+                onStatusUpdate("Gemini is busy, trying a backup model ($model)...")
             }
 
             var attempt = 0
@@ -191,11 +209,17 @@ class GeminiApiClient(
 
                     is GeminiCallResult.ModelUnavailable -> {
                         sawUnavailable = true
+                        if (model == "gemini-3.8-flash") gemini38Failed = true
                         break // Skip this model immediately, try next
                     }
 
                     is GeminiCallResult.RetryableError -> {
                         sawRetryable = true
+                        retryableCount++
+                        if (outcome.httpCode != 429) {
+                            sawQuota429 = false
+                        }
+                        if (model == "gemini-3.8-flash") gemini38Failed = true
                         if (attempt == 0) {
                             onStatusUpdate("Gemini is busy, trying a backup model...")
                             delay(retryDelayProvider().coerceAtLeast(0L))
@@ -207,6 +231,13 @@ class GeminiApiClient(
 
                     is GeminiCallResult.Overloaded -> {
                         sawRetryable = true
+                        sawQuota429 = false
+                        break
+                    }
+
+                    is GeminiCallResult.QuotaExceeded -> {
+                        sawRetryable = true
+                        retryableCount++
                         break
                     }
 
@@ -219,6 +250,7 @@ class GeminiApiClient(
         }
 
         return when {
+            sawRetryable && retryableCount > 0 && sawQuota429 -> GeminiCallResult.QuotaExceeded
             sawRetryable -> GeminiCallResult.Overloaded
             sawUnavailable -> GeminiCallResult.ModelUnavailable("All configured models are unavailable.")
             lastFailure != null -> lastFailure
@@ -245,8 +277,7 @@ class GeminiApiClient(
                     GeminiContent(role = "user", parts = listOf(GeminiPart(text = "Reply with OK.")))
                 ),
                 generationConfig = GeminiGenerationConfig(
-                    temperature = 0.0,
-                    maxOutputTokens = 8
+                    maxOutputTokens = 32
                 )
             )
         )
@@ -260,10 +291,17 @@ class GeminiApiClient(
         try {
             httpClient.newCall(request).execute().use { response ->
                 val code = response.code
+                val body = response.body?.string().orEmpty()
                 if (response.isSuccessful) {
-                    ModelTestResult(cleanModel, true, code, "HTTP $code")
+                    ModelTestResult(cleanModel, true, code, "HTTP $code OK")
                 } else {
-                    ModelTestResult(cleanModel, false, code, "HTTP $code")
+                    val reason = try {
+                        json.decodeFromString<GeminiResponse>(body).error?.status
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val label = if (!reason.isNullOrBlank()) "HTTP $code ($reason)" else "HTTP $code"
+                    ModelTestResult(cleanModel, false, code, label)
                 }
             }
         } catch (_: UnknownHostException) {
@@ -286,7 +324,11 @@ class GeminiApiClient(
         val cleanModel = model.trim().removePrefix("models/")
         val baseConfig = requestPayload.generationConfig ?: GeminiGenerationConfig()
         val adjustedConfig = if (cleanModel == MODEL_WITH_LOW_THINKING) {
-            baseConfig.copy(thinkingConfig = GeminiThinkingConfig(thinkingLevel = "LOW"))
+            // Gemini 3.8 Flash deprecates temperature and supports thinkingLevel "low" | "medium" | "high"
+            baseConfig.copy(
+                temperature = null,
+                thinkingConfig = GeminiThinkingConfig(thinkingLevel = "LOW")
+            )
         } else {
             baseConfig.copy(thinkingConfig = null)
         }
@@ -348,13 +390,13 @@ class GeminiApiClient(
         private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val MODEL_WITH_LOW_THINKING = "gemini-3.8-flash"
-        private const val RETRY_BASE_DELAY_MS = 2_000L
+        private const val RETRY_BASE_DELAY_MS = 1_800L
         const val OVERALL_TIMEOUT_MS = 60_000L
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
-            .callTimeout(25, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
             .build()
     }

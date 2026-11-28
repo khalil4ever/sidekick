@@ -43,7 +43,10 @@ class SidekickPreferences(context: Context) {
                 .map { it.trim().removePrefix("models/") }
                 .filter { it.isNotEmpty() }
                 .distinct()
-            return if (parsed.isEmpty()) DEFAULT_MODELS else parsed
+            if (parsed.isEmpty() || parsed == LEGACY_V102_MODELS) {
+                return DEFAULT_MODELS
+            }
+            return parsed
         }
         set(value) {
             val cleaned = value
@@ -153,10 +156,22 @@ class SidekickPreferences(context: Context) {
         private const val KEY_PENDING_WHATS_NEW_NOTES = "pending_whats_new_notes"
 
         const val DEFAULT_MODEL = "gemini-3.8-flash"
-        val DEFAULT_MODELS: List<String> = listOf(
+        private val LEGACY_V102_MODELS: List<String> = listOf(
             "gemini-3.8-flash",
             "gemini-3.7-flash",
             "gemini-3.5-flash-lite"
+        )
+        /**
+         * Ordered independent backends: note that `gemini-3.7-flash` is deprecated and
+         * silently routed to `gemini-3.8-flash` on Google's side (sharing its 503 pool),
+         * whereas `gemini-3.5-flash-lite`, `gemini-3.6-flash`, and `gemini-3.1-flash-lite`
+         * run on separate serving pools.
+         */
+        val DEFAULT_MODELS: List<String> = listOf(
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.6-flash",
+            "gemini-3.1-flash-lite"
         )
         const val STICKY_MODEL_WINDOW_MS: Long = 10L * 60L * 1000L // 10 minutes
         const val DEFAULT_TONE = "warm, natural, concise"

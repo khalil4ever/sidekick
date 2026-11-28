@@ -25,6 +25,7 @@ sealed class AssistantResult {
     data class InvalidApiKey(val details: String) : AssistantResult()
     data object ModelUnavailable : AssistantResult()
     data object Overloaded : AssistantResult()
+    data object QuotaExceeded : AssistantResult()
     data class Error(val message: String) : AssistantResult()
 }
 
@@ -61,72 +62,81 @@ class SidekickAssistant(
 
         val deadlineMs = System.currentTimeMillis() + GeminiApiClient.OVERALL_TIMEOUT_MS
         val imageBase64 = screenshot.toBase64()
+        val trimmedQuestion = userQuestion?.trim()?.takeIf { it.isNotEmpty() }
 
-        // Step 1: DETECT (JSON only)
-        val appHintLine = AppContextHints.formatForDetectPrompt(screenshot.foregroundPackage)
-        val detectPrompt = buildString {
-            append(
-                """
-                Look at this Android screenshot and return ONLY valid JSON matching this exact schema:
-                {"context": "game|messaging|form|document|shopping|code|settings|other", "user_goal": "short phrase of what the user is likely trying to do", "confidence": 0.0, "screen_details": "brief visual cues: game/app name and key UI elements (e.g. Digimon Alysion memory gauge, security stack, breeding area)"}
-                Rules:
-                - context MUST be one of: game, messaging, form, document, shopping, code, settings, other.
-                - confidence MUST be a number between 0.0 and 1.0.
-                - If you see a Digimon card battle (memory gauge, security stack, breeding area, Digimon cards), mention "Digimon Alysion" and those elements in screen_details.
-                - Output JSON only, with no markdown or extra text.
-                """.trimIndent()
-            )
-            if (appHintLine != null) {
-                append("\n")
-                append(appHintLine)
-            }
-            if (!userQuestion.isNullOrBlank()) {
-                append("\nUser also typed: \"$userQuestion\"")
-            }
-        }
+        // Fast-path: if we already know the context from ForegroundAppDetector or Digimon cues,
+        // skip the extra DETECT API call so we only make ONE Gemini call instead of two!
+        val fastLocalDetection = inferLocalDetection(screenshot.foregroundPackage, trimmedQuestion)
 
-        val detectRequest = GeminiRequest(
-            contents = listOf(
-                GeminiContent(
-                    role = "user",
-                    parts = listOf(
-                        GeminiPart(text = detectPrompt),
-                        GeminiPart(
-                            inlineData = GeminiInlineData(
-                                mimeType = screenshot.mimeType,
-                                data = imageBase64
+        val (detection, detectModel) = if (fastLocalDetection != null) {
+            fastLocalDetection to null
+        } else {
+            val appHintLine = AppContextHints.formatForDetectPrompt(screenshot.foregroundPackage)
+            val detectPrompt = buildString {
+                append(
+                    """
+                    Look at this Android screenshot and return ONLY valid JSON matching this exact schema:
+                    {"context": "game|messaging|form|document|shopping|code|settings|other", "user_goal": "short phrase of what the user is likely trying to do", "confidence": 0.0, "screen_details": "brief visual cues: game/app name and key UI elements (e.g. Digimon Alysion memory gauge, security stack, breeding area)"}
+                    Rules:
+                    - context MUST be one of: game, messaging, form, document, shopping, code, settings, other.
+                    - confidence MUST be a number between 0.0 and 1.0.
+                    - If you see a Digimon card battle (memory gauge, security stack, breeding area, Digimon cards), mention "Digimon Alysion" and those elements in screen_details.
+                    - Output JSON only, with no markdown or extra text.
+                    """.trimIndent()
+                )
+                if (appHintLine != null) {
+                    append("\n")
+                    append(appHintLine)
+                }
+                if (trimmedQuestion != null) {
+                    append("\nUser also typed: \"$trimmedQuestion\"")
+                }
+            }
+
+            val detectRequest = GeminiRequest(
+                contents = listOf(
+                    GeminiContent(
+                        role = "user",
+                        parts = listOf(
+                            GeminiPart(text = detectPrompt),
+                            GeminiPart(
+                                inlineData = GeminiInlineData(
+                                    mimeType = screenshot.mimeType,
+                                    data = imageBase64
+                                )
                             )
                         )
                     )
+                ),
+                generationConfig = GeminiGenerationConfig(
+                    temperature = 0.1,
+                    maxOutputTokens = 240,
+                    responseMimeType = "application/json"
                 )
-            ),
-            generationConfig = GeminiGenerationConfig(
-                temperature = 0.1,
-                maxOutputTokens = 240,
-                responseMimeType = "application/json"
             )
-        )
 
-        val remainingForDetect = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(1_000L)
-        val detectOutcome = apiClient.generateContentWithFallback(
-            apiKey = apiKey,
-            orderedModels = orderedModels,
-            requestPayload = detectRequest,
-            overallTimeoutMs = remainingForDetect,
-            onStatusUpdate = onStatusUpdate
-        )
+            val detectBudget = minOf(25_000L, (deadlineMs - System.currentTimeMillis()).coerceAtLeast(5_000L))
+            val detectOutcome = apiClient.generateContentWithFallback(
+                apiKey = apiKey,
+                orderedModels = orderedModels,
+                requestPayload = detectRequest,
+                overallTimeoutMs = detectBudget,
+                onStatusUpdate = onStatusUpdate
+            )
 
-        val (detection, detectModel) = when (detectOutcome) {
-            is GeminiCallResult.Success -> {
-                onModelSucceeded(detectOutcome.usedModel)
-                GeminiJsonParser.parseDetection(detectOutcome.text) to detectOutcome.usedModel
+            when (detectOutcome) {
+                is GeminiCallResult.Success -> {
+                    onModelSucceeded(detectOutcome.usedModel)
+                    GeminiJsonParser.parseDetection(detectOutcome.text) to detectOutcome.usedModel
+                }
+                is GeminiCallResult.NoInternet -> return AssistantResult.NoInternet
+                is GeminiCallResult.InvalidApiKey -> return AssistantResult.InvalidApiKey(detectOutcome.details)
+                is GeminiCallResult.ModelUnavailable -> return AssistantResult.ModelUnavailable
+                is GeminiCallResult.QuotaExceeded -> return AssistantResult.QuotaExceeded
+                is GeminiCallResult.Overloaded, is GeminiCallResult.RetryableError -> return AssistantResult.Overloaded
+                is GeminiCallResult.BadRequest -> return AssistantResult.Error(detectOutcome.message)
+                is GeminiCallResult.Failure -> return AssistantResult.Error(detectOutcome.message)
             }
-            is GeminiCallResult.NoInternet -> return AssistantResult.NoInternet
-            is GeminiCallResult.InvalidApiKey -> return AssistantResult.InvalidApiKey(detectOutcome.details)
-            is GeminiCallResult.ModelUnavailable -> return AssistantResult.ModelUnavailable
-            is GeminiCallResult.Overloaded, is GeminiCallResult.RetryableError -> return AssistantResult.Overloaded
-            is GeminiCallResult.BadRequest -> return AssistantResult.Error(detectOutcome.message)
-            is GeminiCallResult.Failure -> return AssistantResult.Error(detectOutcome.message)
         }
 
         // Step 2: HELP (select most specific matching skill & build prompt)
@@ -140,7 +150,6 @@ class SidekickAssistant(
             alysionMode = alysionMode
         )
         val selectedSkill = skillRegistry.selectSkill(skillContext, screenshot)
-        val trimmedQuestion = userQuestion?.trim()?.takeIf { it.isNotEmpty() }
         val helpPrompt = selectedSkill.buildPrompt(
             question = trimmedQuestion,
             screenshot = screenshot,
@@ -180,13 +189,12 @@ class SidekickAssistant(
             )
         )
 
-        val remainingForHelp = deadlineMs - System.currentTimeMillis()
-        if (remainingForHelp <= 1_500L) {
-            return AssistantResult.Overloaded
+        val remainingForHelp = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(15_000L)
+        val helpModels = if (!detectModel.isNullOrBlank()) {
+            listOf(detectModel) + orderedModels.filterNot { it == detectModel }
+        } else {
+            orderedModels
         }
-
-        // Prefer the model that just succeeded in DETECT first
-        val helpModels = listOf(detectModel) + orderedModels.filterNot { it == detectModel }
 
         return when (
             val helpResult = apiClient.generateContentWithFallback(
@@ -236,6 +244,7 @@ class SidekickAssistant(
             is GeminiCallResult.NoInternet -> AssistantResult.NoInternet
             is GeminiCallResult.InvalidApiKey -> AssistantResult.InvalidApiKey(helpResult.details)
             is GeminiCallResult.ModelUnavailable -> AssistantResult.ModelUnavailable
+            is GeminiCallResult.QuotaExceeded -> AssistantResult.QuotaExceeded
             is GeminiCallResult.Overloaded, is GeminiCallResult.RetryableError -> AssistantResult.Overloaded
             is GeminiCallResult.BadRequest -> AssistantResult.Error(helpResult.message)
             is GeminiCallResult.Failure -> AssistantResult.Error(helpResult.message)
@@ -359,10 +368,54 @@ class SidekickAssistant(
             is GeminiCallResult.NoInternet -> AssistantResult.NoInternet
             is GeminiCallResult.InvalidApiKey -> AssistantResult.InvalidApiKey(result.details)
             is GeminiCallResult.ModelUnavailable -> AssistantResult.ModelUnavailable
+            is GeminiCallResult.QuotaExceeded -> AssistantResult.QuotaExceeded
             is GeminiCallResult.Overloaded, is GeminiCallResult.RetryableError -> AssistantResult.Overloaded
             is GeminiCallResult.BadRequest -> AssistantResult.Error(result.message)
             is GeminiCallResult.Failure -> AssistantResult.Error(result.message)
         }
+    }
+
+    /**
+     * When Usage Access tells us the foreground app (or the user explicitly typed a question),
+     * we can skip the extra DETECT round-trip and go straight to HELP in a single API call,
+     * cutting latency and rate-limit usage in half.
+     */
+    private fun inferLocalDetection(
+        foregroundPackage: String?,
+        typedQuestion: String?
+    ): DetectionResponse? {
+        val pkg = foregroundPackage.orEmpty().lowercase()
+        if (pkg.contains("digimon") || pkg.contains("alysion")) {
+            return DetectionResponse(
+                context = "game",
+                userGoal = typedQuestion ?: "find the best Digimon Alysion play",
+                confidence = 0.95,
+                screenDetails = "Digimon Alysion"
+            )
+        }
+
+        val hint = AppContextHints.hintFor(foregroundPackage)
+        if (hint?.suggestedContext != null) {
+            return DetectionResponse(
+                context = hint.suggestedContext,
+                userGoal = typedQuestion ?: hint.hintText,
+                confidence = 0.90,
+                screenDetails = hint.appLabel
+            )
+        }
+
+        if (!typedQuestion.isNullOrBlank()) {
+            val qLower = typedQuestion.lowercase()
+            if (qLower.contains("digimon") || qLower.contains("digivolve") || qLower.contains("memory gauge")) {
+                return DetectionResponse(
+                    context = "game",
+                    userGoal = typedQuestion,
+                    confidence = 0.95,
+                    screenDetails = "Digimon Alysion"
+                )
+            }
+        }
+        return null
     }
 
     fun clearConversation() {
