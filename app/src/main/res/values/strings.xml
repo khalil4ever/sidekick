@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Sidekick</string>
+    <string name="notification_channel_name">Sidekick Overlay</string>
+    <string name="notification_channel_desc">Keeps Sidekick floating bubble and screen capture ready.</string>
+    <string name="notification_title">Sidekick is active</string>
+    <string name="notification_text">Tap the floating bubble whenever you need help.</string>
+    <string name="notification_text_disconnected">Screen capture paused. Tap bubble to reconnect.</string>
+    <string name="notification_action_stop">Stop Sidekick</string>
+</resources>
